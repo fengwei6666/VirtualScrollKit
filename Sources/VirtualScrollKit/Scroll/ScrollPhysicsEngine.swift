@@ -44,6 +44,10 @@ final class ScrollPhysicsEngine {
         return 1.0 - pow(-2.0 * t + 2.0, 3.0) / 2.0
     }
 
+    func easeOut(_ t: Double) -> Double {
+        1.0 - pow(1.0 - t, 3.0)
+    }
+
     func autoScrollDelta(speed: Float, dt: CFTimeInterval) -> CGFloat {
         // Convert speed level [1,10] to actual movement on the primary axis.
         let clampedSpeed = max(1, min(10, speed))

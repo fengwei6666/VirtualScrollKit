@@ -24,6 +24,8 @@ open class VirtualScrollView: UIView {
     }
 
     public var minimumHeaderFooterLength: CGFloat = 0.1
+    public var bounces: Bool = true
+    public var bounceDistance: CGFloat = 120
     public var effectEngine: ScrollEffectEngine = NoOpScrollEffectEngine()
     // If true, parent and child pans can recognize together when movement axes differ.
     public var allowsOrthogonalSimultaneousPan: Bool = true
@@ -61,6 +63,7 @@ open class VirtualScrollView: UIView {
     private var scrollDuration = 0.0
     private var scrollDistance = 0.0
     private var startVelocity = CGFloat(0)
+    private var scrollUsesBounceCurve = false
 
     private lazy var pan: UIPanGestureRecognizer = {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(didPan(_:)))
@@ -180,8 +183,29 @@ extension VirtualScrollView {
         startTime = CACurrentMediaTime()
         let viewportLength = max(1, bounds.size.scrollPrimaryLength(axis: axis))
         scrollDuration = max(0.2, min(0.66, Double(abs(scrollDistance) / viewportLength)))
+        scrollUsesBounceCurve = false
         scrolling = true
         startAnimation()
+    }
+
+    /// Switch axis and mode while preserving current item index.
+    /// The in-item offset is reset to 0 so caller can keep a stable page anchor.
+    public func switchScrollBehaviorKeepingIndex(axis: ScrollAxis, mode: ScrollMode) {
+        guard !dragging else { return }
+        let anchorIndex = preferredBehaviorSwitchAnchorIndex()
+        let target = ScrollContentOffset(index: anchorIndex, offset: 0)
+
+        stopAnimation()
+        self.axis = axis
+        scrollMode = mode
+
+        guard !bounds.equalTo(.zero) else {
+            contentOffset = target
+            return
+        }
+
+        contentOffset = clamped(target)
+        relayout(emitScrollCallback: false, notifyIndexChange: true)
     }
 
     public func startAutoScroll(_ speed: Float) {
@@ -195,6 +219,25 @@ extension VirtualScrollView {
 
     public func stopAutoScroll() {
         stopAnimation()
+    }
+}
+
+private extension VirtualScrollView {
+    func preferredBehaviorSwitchAnchorIndex() -> ScrollItemIndex {
+        if isIndexRepresentableInSnapshot(indexAtCenter) {
+            return indexAtCenter
+        }
+        return contentOffset.index
+    }
+
+    func isIndexRepresentableInSnapshot(_ index: ScrollItemIndex) -> Bool {
+        let section = index.indexPath.section
+        guard section >= 0, section < snapshot.numberOfSections else { return false }
+        if index.type == .cell {
+            let row = index.indexPath.row
+            return row >= 0 && row < snapshot.numberOfItems(in: section)
+        }
+        return true
     }
 }
 
@@ -226,6 +269,8 @@ private extension VirtualScrollView {
             viewportSize: bounds.size,
             contentInset: contentInset,
             minimumHeaderFooterLength: minimumHeaderFooterLength,
+            allowsEdgeBounce: bounces,
+            edgeBounceDistance: bounceDistance,
             lengthProvider: { [weak self] index in
                 guard let self = self, let dataSource = self.dataSource else { return 0 }
                 return dataSource.scrollView(self, lengthFor: index)
@@ -306,14 +351,24 @@ private extension VirtualScrollView {
         case .ended, .cancelled, .failed:
             dragging = false
             startVelocity = pan.velocity(in: pan.view).scrollPrimaryLength(axis: axis)
-            decelerating = scrollEngine.shouldDecelerate(velocity: startVelocity)
-            delegate?.scrollViewDidEndDragging(self, willDecelerate: decelerating)
-
-            if decelerating {
-                lastStepTime = CACurrentMediaTime()
-                startAnimation()
+            if case .paging = scrollMode {
+                decelerating = false
+                delegate?.scrollViewDidEndDragging(self, willDecelerate: false)
+                if !applyBounceIfNeeded() {
+                    applyPagingIfNeeded(velocity: startVelocity)
+                }
             } else {
-                applyPagingIfNeeded()
+                decelerating = scrollEngine.shouldDecelerate(velocity: startVelocity)
+                delegate?.scrollViewDidEndDragging(self, willDecelerate: decelerating)
+
+                if decelerating {
+                    lastStepTime = CACurrentMediaTime()
+                    startAnimation()
+                } else {
+                    if !applyBounceIfNeeded() {
+                        applyPagingIfNeeded()
+                    }
+                }
             }
         default:
             break
@@ -326,13 +381,17 @@ private extension VirtualScrollView {
 
         if scrolling {
             let t = min(1.0, (now - startTime) / max(0.001, scrollDuration))
-            let delta = scrollDistance * CGFloat(scrollEngine.easeInOut(t))
+            let progress = scrollUsesBounceCurve ? scrollEngine.easeOut(t) : scrollEngine.easeInOut(t)
+            let delta = scrollDistance * CGFloat(progress)
             contentOffset = layoutEngine.targetOffset(from: startOffset, delta: delta, context: context())
             relayout(emitScrollCallback: true, notifyIndexChange: true)
             if t >= 0.99999 {
                 scrolling = false
+                scrollUsesBounceCurve = false
                 delegate?.scrollViewDidEndScrollAnimation(self)
-                applyPagingIfNeeded()
+                if !applyBounceIfNeeded() {
+                    applyPagingIfNeeded()
+                }
             }
             return
         }
@@ -343,10 +402,27 @@ private extension VirtualScrollView {
             startVelocity = stepData.newVelocity
             contentOffset = layoutEngine.targetOffset(from: contentOffset, delta: -stepData.delta, context: context())
             relayout(emitScrollCallback: true, notifyIndexChange: true)
+
+            let overscroll = max(leadingOverscroll, trailingOverscroll)
+            if overscroll > 0.5 {
+                // Edge overscroll should quickly hand off to bounce-back rather than long tail deceleration.
+                startVelocity *= 0.65
+                if abs(startVelocity) <= 45 {
+                    decelerating = false
+                    delegate?.scrollViewDidEndDecelerating(self)
+                    if !applyBounceIfNeeded() {
+                        applyPagingIfNeeded()
+                    }
+                    return
+                }
+            }
+
             if abs(startVelocity) <= 1 {
                 decelerating = false
                 delegate?.scrollViewDidEndDecelerating(self)
-                applyPagingIfNeeded()
+                if !applyBounceIfNeeded() {
+                    applyPagingIfNeeded()
+                }
             }
             return
         }
@@ -357,7 +433,8 @@ private extension VirtualScrollView {
             let delta = scrollEngine.autoScrollDelta(speed: autoSpeed, dt: dt)
             contentOffset = layoutEngine.targetOffset(from: contentOffset, delta: delta, context: context())
             relayout(emitScrollCallback: true, notifyIndexChange: true)
-            if trailingOverscroll > 0.00001 {
+            let reachedTrailingEdge = trailingOverscroll > 0.00001 || (!bounces && isAtTrailingEdge())
+            if reachedTrailingEdge {
                 if autoScrollNeedsFinalCallback {
                     delegate?.scrollViewDidScroll(self)
                     autoScrollNeedsFinalCallback = false
@@ -388,6 +465,7 @@ private extension VirtualScrollView {
         displayLink = nil
         scrolling = false
         decelerating = false
+        scrollUsesBounceCurve = false
 
         if autoScrolling && autoScrollNeedsFinalCallback {
             delegate?.scrollViewDidScroll(self)
@@ -397,32 +475,99 @@ private extension VirtualScrollView {
         autoScrollNeedsFinalCallback = false
     }
 
-    func applyPagingIfNeeded() {
+    func applyPagingIfNeeded(velocity: CGFloat? = nil) {
         guard case let .paging(config) = scrollMode else { return }
 
-        let length = itemLength(for: contentOffset.index)
-        guard length > 0 else { return }
+        let canonical = canonicalPagingOffset(from: contentOffset)
+        let cellLength = itemLength(for: canonical.index)
+        guard cellLength > 0 else { return }
+        let pageLength = config.pageLength > 0 ? config.pageLength : cellLength
+        let pageStep = max(1, pageLength + config.pageSpacing)
 
-        var target = contentOffset
+        var target = canonical
+        // delta>0 means content moves toward trailing side; pan velocity sign is opposite.
+        let decisionVelocity = -(velocity ?? startVelocity)
         // Fast swipe uses velocity to decide direction; slow swipe snaps by half-page threshold.
-        if abs(startVelocity) > config.velocityThreshold {
-            if startVelocity > 0 {
-                let nextOffset = layoutEngine.targetOffset(from: contentOffset, delta: length, context: context())
+        if abs(decisionVelocity) > config.velocityThreshold {
+            let epsilon: CGFloat = 0.001
+            if decisionVelocity > 0 {
+                // Move at most one page toward trailing side.
+                let deltaToNext = max(epsilon, cellLength - canonical.offset + config.pageSpacing + epsilon)
+                let nextOffset = layoutEngine.targetOffset(from: canonical, delta: deltaToNext, context: context())
                 target = ScrollContentOffset(index: nextOffset.index, offset: 0)
+            } else if canonical.offset > epsilon {
+                // Already inside this page range; fast reverse should settle to this page start, not skip one more page.
+                target = ScrollContentOffset(index: canonical.index, offset: 0)
             } else {
-                let previousOffset = layoutEngine.targetOffset(from: contentOffset, delta: -length, context: context())
+                // At exact page boundary, move one page toward leading side.
+                let previousOffset = layoutEngine.targetOffset(from: canonical, delta: -epsilon - config.pageSpacing, context: context())
                 target = ScrollContentOffset(index: previousOffset.index, offset: 0)
             }
-        } else if contentOffset.offset > length * 0.5 {
-            let nextOffset = layoutEngine.targetOffset(from: contentOffset, delta: length - contentOffset.offset, context: context())
+        } else if canonical.offset > cellLength * 0.5 {
+            let deltaToNext = max(0.001, cellLength - canonical.offset + 0.001)
+            let nextOffset = layoutEngine.targetOffset(from: canonical, delta: deltaToNext, context: context())
             target = ScrollContentOffset(index: nextOffset.index, offset: 0)
         } else {
-            target = ScrollContentOffset(index: contentOffset.index, offset: 0)
+            target = ScrollContentOffset(index: canonical.index, offset: 0)
         }
 
         if target.index.compare(contentOffset.index) != .orderedSame || abs(target.offset - contentOffset.offset) > 0.5 {
+            // Avoid paging chain on animation completion; next decision should come from next gesture.
+            startVelocity = 0
             scrollTo(target, animate: true)
         }
+    }
+
+    func canonicalPagingOffset(from raw: ScrollContentOffset) -> ScrollContentOffset {
+        var offset = raw
+        let epsilon: CGFloat = 0.0001
+        while true {
+            let length = itemLength(for: offset.index)
+            guard length > 0, offset.offset >= length - epsilon else { break }
+            let advanced = layoutEngine.targetOffset(from: offset, delta: epsilon, context: context())
+            if advanced.index.compare(offset.index) == .orderedSame {
+                break
+            }
+            offset = advanced
+        }
+        return offset
+    }
+
+    func isAtTrailingEdge() -> Bool {
+        let probe = layoutEngine.targetOffset(from: contentOffset, delta: 1, context: context())
+        return probe.index.compare(contentOffset.index) == .orderedSame && abs(probe.offset - contentOffset.offset) <= 0.0001
+    }
+
+    @discardableResult
+    func applyBounceIfNeeded() -> Bool {
+        guard bounces else { return false }
+        guard !dragging, !decelerating, !scrolling else { return false }
+
+        let target = clamped(contentOffset)
+        if target.index.compare(contentOffset.index) != .orderedSame || abs(target.offset - contentOffset.offset) > 0.5 {
+            startBounceAnimation(to: target)
+            return true
+        }
+        return false
+    }
+
+    func startBounceAnimation(to target: ScrollContentOffset) {
+        stopAnimation()
+        startOffset = contentOffset
+        scrollDistance = distance(from: contentOffset, to: target)
+        if abs(scrollDistance) < 0.5 {
+            contentOffset = target
+            relayout(emitScrollCallback: false, notifyIndexChange: true)
+            return
+        }
+
+        let viewportLength = max(1, bounds.size.scrollPrimaryLength(axis: axis))
+        let normalized = min(1, Double(abs(scrollDistance) / viewportLength))
+        scrollDuration = max(0.12, min(0.22, 0.12 + normalized * 0.10))
+        startTime = CACurrentMediaTime()
+        scrollUsesBounceCurve = true
+        scrolling = true
+        startAnimation()
     }
 
     func itemLength(for index: ScrollItemIndex) -> CGFloat {
@@ -467,7 +612,8 @@ extension VirtualScrollView: UIGestureRecognizerDelegate {
         guard gestureRecognizer == pan else { return true }
         let touchedView = touch.view
 
-        if let resolverDecision = resolveParentPanDecision(from: touchedView), resolverDecision == false {
+        if let shouldParentHandlePan = resolveParentPanDecision(from: touchedView),
+           shouldParentHandlePan {
             return false
         }
 
@@ -523,6 +669,14 @@ private extension VirtualScrollView {
     func resolveParentPanDecision(from view: UIView?) -> Bool? {
         var current = view
         while let node = current, node !== self {
+            if let resolver = node as? VirtualScrollPanConflictResolver {
+                return resolver.virtualScrollView(self, shouldParentHandlePan: pan)
+            }
+            current = node.superview
+        }
+
+        current = superview
+        while let node = current {
             if let resolver = node as? VirtualScrollPanConflictResolver {
                 return resolver.virtualScrollView(self, shouldParentHandlePan: pan)
             }

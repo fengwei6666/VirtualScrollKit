@@ -6,6 +6,8 @@ struct ScrollLayoutContext {
     let viewportSize: CGSize
     let contentInset: UIEdgeInsets
     let minimumHeaderFooterLength: CGFloat
+    let allowsEdgeBounce: Bool
+    let edgeBounceDistance: CGFloat
     let lengthProvider: (ScrollItemIndex) -> CGFloat
 }
 
@@ -17,6 +19,14 @@ protocol ScrollLayoutEngine: AnyObject {
 }
 
 final class LinearScrollLayoutEngine: ScrollLayoutEngine {
+    private struct ScrollBounds {
+        let first: ScrollItemIndex
+        let last: ScrollItemIndex
+        let totalLength: CGFloat
+        let minPosition: CGFloat
+        let maxPosition: CGFloat
+    }
+
     var axis: ScrollAxis
 
     init(axis: ScrollAxis) {
@@ -24,80 +34,49 @@ final class LinearScrollLayoutEngine: ScrollLayoutEngine {
     }
 
     func clamp(_ offset: ScrollContentOffset, context: ScrollLayoutContext) -> ScrollContentOffset {
-        // Normalize arbitrary offset into a legal (index, localOffset) pair.
-        guard context.snapshot.numberOfSections > 0 else { return .zero }
-
-        var index = offset.index
-        var currentOffset = offset.offset
-
-        if !hasItem(index, context: context) {
-            if let first = firstIndex(context: context) {
-                index = first
-                currentOffset = 0
-            } else {
-                return .zero
-            }
-        }
-
-        while currentOffset < 0, let previous = previousIndex(before: index, context: context) {
-            currentOffset += itemLength(previous, context: context)
-            index = previous
-        }
-        if currentOffset < 0 {
-            currentOffset = 0
-        }
-
-        while true {
-            let length = itemLength(index, context: context)
-            if currentOffset <= length {
-                break
-            }
-            guard let next = nextIndex(after: index, context: context) else {
-                currentOffset = length
-                break
-            }
-            currentOffset -= length
-            index = next
-        }
-
-        return ScrollContentOffset(index: index, offset: currentOffset)
+        guard let bounds = bounds(in: context) else { return .zero }
+        let normalized = normalize(offset, context: context, preserveEdgeOverscroll: true)
+        let positionValue = position(of: normalized, bounds: bounds, context: context)
+        let clampedPosition = min(max(positionValue, bounds.minPosition), bounds.maxPosition)
+        return contentOffset(from: clampedPosition, bounds: bounds, context: context)
     }
 
     func targetOffset(from: ScrollContentOffset, delta: CGFloat, context: ScrollLayoutContext) -> ScrollContentOffset {
         guard abs(delta) > 0.0001 else { return from }
-        var index = from.index
-        var value = from.offset + delta
+        guard let bounds = bounds(in: context) else { return .zero }
 
-        if delta > 0 {
-            while true {
-                let length = itemLength(index, context: context)
-                if value <= length {
-                    break
-                }
-                guard let next = nextIndex(after: index, context: context) else {
-                    value = length
-                    break
-                }
-                value -= length
-                index = next
-            }
-        } else {
-            while value < 0 {
-                guard let previous = previousIndex(before: index, context: context) else {
-                    value = 0
-                    break
-                }
-                value += itemLength(previous, context: context)
-                index = previous
-            }
+        let normalized = normalize(from, context: context, preserveEdgeOverscroll: true)
+        let currentPosition = position(of: normalized, bounds: bounds, context: context)
+        let adjustedDelta = applyEdgeDampingIfNeeded(delta: delta, position: currentPosition, bounds: bounds, context: context)
+        var nextPosition = currentPosition + adjustedDelta
+        if !context.allowsEdgeBounce {
+            nextPosition = min(max(nextPosition, bounds.minPosition), bounds.maxPosition)
         }
 
-        return clamp(ScrollContentOffset(index: index, offset: value), context: context)
+        return contentOffset(from: nextPosition, bounds: bounds, context: context)
     }
 
     func visibleLayout(from: ScrollContentOffset, context: ScrollLayoutContext) -> ScrollVisibleLayoutResult {
         // Build visible attributes by scanning from the resolved anchor index.
-        let resolved = clamp(from, context: context)
+        guard let bounds = bounds(in: context) else {
+            return ScrollVisibleLayoutResult(
+                resolvedOffset: .zero,
+                attributes: [],
+                indexAtCenter: nil,
+                leadingOverscroll: 0,
+                trailingOverscroll: 0
+            )
+        }
+
+        let normalized = normalize(from, context: context, preserveEdgeOverscroll: true)
+        let resolved: ScrollContentOffset
+        if context.allowsEdgeBounce {
+            resolved = normalized
+        } else {
+            let positionValue = position(of: normalized, bounds: bounds, context: context)
+            let clampedPosition = min(max(positionValue, bounds.minPosition), bounds.maxPosition)
+            resolved = contentOffset(from: clampedPosition, bounds: bounds, context: context)
+        }
         guard hasItem(resolved.index, context: context) else {
             return ScrollVisibleLayoutResult(
                 resolvedOffset: .zero,
@@ -117,7 +96,6 @@ final class LinearScrollLayoutEngine: ScrollLayoutEngine {
         var current = resolved.index
         var cursor = -resolved.offset
         var centerIndex: ScrollItemIndex?
-        var reachedEnd = false
 
         while true {
             guard hasItem(current, context: context) else { break }
@@ -136,14 +114,14 @@ final class LinearScrollLayoutEngine: ScrollLayoutEngine {
             }
 
             guard let next = nextIndex(after: current, context: context) else {
-                reachedEnd = true
                 break
             }
             current = next
         }
 
-        let leadingOverscroll = max(0, -resolved.offset - leadingInset)
-        let trailingOverscroll = reachedEnd ? max(0, viewportLength - cursor - trailingInset) : 0
+        let resolvedPosition = position(of: resolved, bounds: bounds, context: context)
+        let leadingOverscroll = max(0, bounds.minPosition - resolvedPosition)
+        let trailingOverscroll = max(0, resolvedPosition - bounds.maxPosition)
 
         return ScrollVisibleLayoutResult(
             resolvedOffset: resolved,
@@ -165,6 +143,133 @@ final class LinearScrollLayoutEngine: ScrollLayoutEngine {
 
     private func itemLength(_ index: ScrollItemIndex, context: ScrollLayoutContext) -> CGFloat {
         max(0.01, context.lengthProvider(index))
+    }
+
+    private func normalize(_ offset: ScrollContentOffset,
+                           context: ScrollLayoutContext,
+                           preserveEdgeOverscroll: Bool) -> ScrollContentOffset {
+        guard context.snapshot.numberOfSections > 0 else { return .zero }
+
+        var index = offset.index
+        var currentOffset = offset.offset
+
+        if !hasItem(index, context: context) {
+            guard let first = firstIndex(context: context) else { return .zero }
+            index = first
+            currentOffset = 0
+        }
+
+        while currentOffset < 0 {
+            guard let previous = previousIndex(before: index, context: context) else {
+                if !preserveEdgeOverscroll {
+                    currentOffset = 0
+                }
+                return ScrollContentOffset(index: index, offset: currentOffset)
+            }
+            currentOffset += itemLength(previous, context: context)
+            index = previous
+        }
+
+        while true {
+            let length = itemLength(index, context: context)
+            if currentOffset <= length {
+                break
+            }
+            guard let next = nextIndex(after: index, context: context) else {
+                if !preserveEdgeOverscroll {
+                    currentOffset = length
+                }
+                break
+            }
+            currentOffset -= length
+            index = next
+        }
+
+        return ScrollContentOffset(index: index, offset: currentOffset)
+    }
+
+    private func applyEdgeDampingIfNeeded(delta: CGFloat,
+                                          position: CGFloat,
+                                          bounds: ScrollBounds,
+                                          context: ScrollLayoutContext) -> CGFloat {
+        guard context.allowsEdgeBounce else {
+            return delta
+        }
+
+        let bounceDistance = max(1, context.edgeBounceDistance)
+
+        if delta < 0, position <= bounds.minPosition {
+            let overscroll = max(0, bounds.minPosition - position)
+            let factor = max(0, 1 - min(overscroll, bounceDistance) / bounceDistance)
+            return min(-0.01, delta * factor)
+        }
+
+        if delta > 0, position >= bounds.maxPosition {
+            let overscroll = max(0, position - bounds.maxPosition)
+            let factor = max(0, 1 - min(overscroll, bounceDistance) / bounceDistance)
+            return max(0.01, delta * factor)
+        }
+
+        return delta
+    }
+
+    private func bounds(in context: ScrollLayoutContext) -> ScrollBounds? {
+        guard let first = firstIndex(context: context) else { return nil }
+
+        var total: CGFloat = 0
+        var current = first
+        while true {
+            total += itemLength(current, context: context)
+            guard let next = nextIndex(after: current, context: context) else { break }
+            current = next
+        }
+
+        let viewportLength = context.viewportSize.scrollPrimaryLength(axis: axis)
+        let leadingInset = context.contentInset.scrollLeadingInset(axis: axis)
+        let trailingInset = context.contentInset.scrollTrailingInset(axis: axis)
+        let minPosition = -leadingInset
+        let maxPosition = max(minPosition, total - viewportLength + trailingInset)
+        return ScrollBounds(first: first, last: current, totalLength: total, minPosition: minPosition, maxPosition: maxPosition)
+    }
+
+    private func position(of offset: ScrollContentOffset,
+                          bounds: ScrollBounds,
+                          context: ScrollLayoutContext) -> CGFloat {
+        var total = offset.offset
+        var current = bounds.first
+        while current.compare(offset.index) != .orderedSame {
+            total += itemLength(current, context: context)
+            guard let next = nextIndex(after: current, context: context) else { break }
+            current = next
+        }
+        return total
+    }
+
+    private func contentOffset(from position: CGFloat,
+                               bounds: ScrollBounds,
+                               context: ScrollLayoutContext) -> ScrollContentOffset {
+        if position < 0 {
+            return ScrollContentOffset(index: bounds.first, offset: position)
+        }
+        if position > bounds.totalLength {
+            let extra = position - bounds.totalLength
+            let base = itemLength(bounds.last, context: context)
+            return ScrollContentOffset(index: bounds.last, offset: base + extra)
+        }
+
+        var remain = position
+        var current = bounds.first
+        while true {
+            let length = itemLength(current, context: context)
+            if remain <= length {
+                return ScrollContentOffset(index: current, offset: remain)
+            }
+            remain -= length
+            guard let next = nextIndex(after: current, context: context) else {
+                return ScrollContentOffset(index: current, offset: length)
+            }
+            current = next
+        }
     }
 
     private func hasItem(_ index: ScrollItemIndex, context: ScrollLayoutContext) -> Bool {
