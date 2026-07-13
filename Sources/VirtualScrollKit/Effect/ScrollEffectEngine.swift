@@ -166,6 +166,59 @@ public final class CoverFlowScrollEffectEngine: ScrollEffectEngine {
     public func didApply(context: ScrollEffectContext) {}
 }
 
+public final class PageFlipScrollEffectEngine: ScrollEffectEngine {
+    private let maxAngleDegrees: CGFloat
+    private let perspective: CGFloat
+    private let minAlpha: CGFloat
+    private let maxDepth: CGFloat
+    private let travelRatio: CGFloat
+
+    public init(maxAngleDegrees: CGFloat = 72,
+                perspective: CGFloat = -1 / 620,
+                minAlpha: CGFloat = 0.32,
+                maxDepth: CGFloat = 110,
+                travelRatio: CGFloat = 0.22) {
+        self.maxAngleDegrees = max(0, min(maxAngleDegrees, 89))
+        self.perspective = perspective
+        self.minAlpha = max(0.1, min(minAlpha, 1))
+        self.maxDepth = max(0, maxDepth)
+        self.travelRatio = max(0, min(travelRatio, 0.45))
+    }
+
+    public func willApply(context: ScrollEffectContext) {}
+
+    public func apply(cell: VirtualScrollCell, attribute: ScrollLayoutAttribute, context: ScrollEffectContext) {
+        let distance = normalizedDistanceToViewportCenter(attribute: attribute, context: context)
+        let clamped = min(1, abs(distance))
+        let sign: CGFloat = distance >= 0 ? 1 : -1
+
+        let angle = maxAngleDegrees * .pi / 180 * clamped
+        let depth = -maxDepth * clamped
+        let alpha = 1 - (1 - minAlpha) * pow(clamped, 1.15)
+
+        var transform3D = CATransform3DIdentity
+        transform3D.m34 = perspective
+        switch context.axis {
+        case .horizontal:
+            let shift = attribute.frame.width * travelRatio * clamped
+            transform3D = CATransform3DTranslate(transform3D, -sign * shift, 0, 0)
+            transform3D = CATransform3DRotate(transform3D, sign * angle, 0, 1, 0)
+        case .vertical:
+            let shift = attribute.frame.height * travelRatio * clamped
+            transform3D = CATransform3DTranslate(transform3D, 0, -sign * shift, 0)
+            transform3D = CATransform3DRotate(transform3D, -sign * angle, 1, 0, 0)
+        }
+        transform3D = CATransform3DTranslate(transform3D, 0, 0, depth)
+
+        cell.transform = .identity
+        cell.layer.transform = transform3D
+        cell.layer.zPosition = 1000 - clamped * 1000
+        cell.alpha = alpha
+    }
+
+    public func didApply(context: ScrollEffectContext) {}
+}
+
 private func normalizedDistanceToViewportCenter(attribute: ScrollLayoutAttribute, context: ScrollEffectContext) -> CGFloat {
     let viewportLength = max(1, context.axis == .vertical ? context.viewportBounds.height : context.viewportBounds.width)
     let viewportCenter = viewportLength * 0.5

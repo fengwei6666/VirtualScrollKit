@@ -157,12 +157,13 @@ final class ParentScrollView: UIScrollView, VirtualScrollPanConflictResolver {
 
 ## 滚动特效
 
-框架内置 4 个效果引擎：
+框架内置 5 个效果引擎：
 
 - `NoOpScrollEffectEngine`
 - `FadeScaleScrollEffectEngine`
 - `StackedCardScrollEffectEngine`
 - `CoverFlowScrollEffectEngine`
+- `PageFlipScrollEffectEngine`
 
 使用方式：
 
